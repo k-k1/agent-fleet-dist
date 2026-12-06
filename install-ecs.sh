@@ -22,8 +22,27 @@
 #   - With the ingress stack already up, a re-run with a newer AF_VERSION hands over to
 #     update.sh. The same version prints the summary again, or, when that upgrade stopped part
 #     way (update.sh exits non-zero after moving the ingress stack), runs update.sh again.
+#   - A build after a teardown reuses the NAT Elastic IP the teardown kept, when the rebuild record
+#     (capture-env.sh's) names it and it is still allocated and unattached; otherwise 00-network
+#     allocates a new one and the output says so.
 #   - master-key and cookie-secret are generated only when SSM does not have them. An existing
 #     value is never overwritten: a new master-key would make every stored secret unreadable.
+#
+# The rest of an ECS deployment's life runs through the same file, with the same bundle download
+# and checksum, the same private AWS config and the same account and region:
+#
+#   curl -fsSL <this script> | bash -s -- pause [--fast] [--keep-db] [--keep-nat] [--yes]
+#   curl -fsSL <this script> | bash -s -- resume
+#   curl -fsSL <this script> | bash -s -- teardown [--purge-retained] [--purge-secrets] [--keep-nat-eip|--release-nat-eip] [--yes]
+#
+# They run the bundle's pause.sh, pause.sh --up and teardown.sh. Without --yes a run prints the
+# plan and stops. The account and region are printed before anything is changed; a teardown with
+# a terminal also asks for the FQDN to be typed. When the rebuild record (capture-env.sh's) is
+# missing, as it is once CloudShell reclaims the home directory, it is made again from the live
+# stacks first. A run cut off by the CloudShell session (the waits take up to 35 minutes) is run
+# again with the same command and carries on from what AWS holds; pause --fast shortens the waits.
+# ecs only (ec2-single has no pause and no teardown script). The stack prefix and the region come
+# from AF_INSTALL_STACK_PREFIX and AF_INSTALL_REGION as in a build.
 #
 # Answers come from the terminal (/dev/tty, so `curl | bash` can ask), from the AF_INSTALL_*
 # variables below, or from a file of AF_INSTALL_*=value lines (AF_INSTALL_ANSWERS). As soon as
@@ -271,9 +290,68 @@ need() {
   ask "$@"
 }
 
+# ---- subcommand -------------------------------------------------------------
+# No argument is a build or an upgrade, as before. The lifecycle flags are the deploy scripts' own;
+# the destructive ones are never taken from AF_INSTALL_YES, which a build's answers file may hold.
+SUBCMD="" LC_YES=0 LC_FAST=0 LC_KEEP_DB=0 LC_KEEP_NAT=0 LC_PURGE_RETAINED=0 LC_PURGE_SECRETS=0
+LC_NAT_EIP=ask   # teardown: ask (the terminal is asked, no terminal keeps) | keep | release
+lifecycle_usage() {
+  cat >&2 <<'EOF'
+usage: install-ecs.sh                     build or upgrade (answers: see the top of this script)
+       install-ecs.sh pause [--fast] [--keep-db] [--keep-nat] [--yes]
+       install-ecs.sh resume
+       install-ecs.sh teardown [--purge-retained] [--purge-secrets] [--keep-nat-eip|--release-nat-eip] [--yes]
+  --yes             do it (without it the plan is printed and nothing is changed)
+  --fast            pause: stop the slots and the engines' GPU boxes directly instead of waiting
+                    for the Control Plane to put them to sleep (saves up to 35 minutes)
+  --keep-db         pause: leave the database running
+  --keep-nat        pause: leave the NAT gateway in place
+  --purge-retained  teardown: also delete what Persistence=retain kept (final snapshot, EFS, backups)
+  --purge-secrets   teardown: also delete the SSM secrets under the deployment's prefix
+  --keep-nat-eip    teardown: keep the NAT gateway's Elastic IP, so a rebuild egresses from the same
+                    address (the default; a terminal is asked, and no terminal keeps it)
+  --release-nat-eip teardown: release it, so nothing is left unattached and billed (a rebuild takes
+                    a new address)
+EOF
+}
+if [ $# -gt 0 ]; then
+  case "$1" in
+    pause|resume|teardown) SUBCMD="$1"; shift ;;
+    -h|--help) lifecycle_usage; exit 0 ;;
+    *) lifecycle_usage; die_usage "unknown argument '$1' (a build takes none; the subcommands are pause, resume and teardown)" ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$SUBCMD:$1" in
+      *:-h|*:--help) lifecycle_usage; exit 0 ;;
+      pause:--yes|teardown:--yes) LC_YES=1 ;;
+      pause:--fast) LC_FAST=1 ;;
+      pause:--keep-db) LC_KEEP_DB=1 ;;
+      pause:--keep-nat) LC_KEEP_NAT=1 ;;
+      teardown:--purge-retained) LC_PURGE_RETAINED=1 ;;
+      teardown:--purge-secrets) LC_PURGE_SECRETS=1 ;;
+      teardown:--keep-nat-eip)    [ "$LC_NAT_EIP" != release ] || die_usage "--keep-nat-eip and --release-nat-eip exclude each other"; LC_NAT_EIP=keep ;;
+      teardown:--release-nat-eip) [ "$LC_NAT_EIP" != keep ] || die_usage "--keep-nat-eip and --release-nat-eip exclude each other"; LC_NAT_EIP=release ;;
+      *) lifecycle_usage; die_usage "$SUBCMD does not take '$1'" ;;
+    esac
+    shift
+  done
+fi
+
 # ---- mode -------------------------------------------------------------------
 if [ -n "${AF_INSTALL_ANSWERS:-}" ]; then load_answers_file "$AF_INSTALL_ANSWERS"; fi
-if any_answer_given; then
+# A subcommand asks only what names the deployment: another answer left in the environment by a
+# build (AF_INSTALL_YES=1, AF_INSTALL_TARGET=ecs ...) must not decide that the questions are skipped.
+lifecycle_answer_given() {
+  local k
+  for k in REGION STACK_PREFIX; do [ -z "$(ans "$k")" ] || return 0; done
+  return 1
+}
+if [ -n "$SUBCMD" ]; then
+  # Every question has a default (the region the session runs in, af-ecs).
+  if lifecycle_answer_given; then INTERACTIVE=0
+  elif have_tty; then INTERACTIVE=1
+  else INTERACTIVE=0; fi
+elif any_answer_given; then
   INTERACTIVE=0
 elif have_tty; then
   INTERACTIVE=1
@@ -306,7 +384,14 @@ if [ -z "$PROFILE" ]; then
   OWN_CONFIG=1
 fi
 profile_region="$(aws configure get region --profile "$PROFILE" 2>/dev/null || true)"
-need TARGET "what to build: ecs (ECS, several stacks) or ec2-single (one instance running Docker Compose)" ecs valid_target
+if [ -n "$SUBCMD" ]; then
+  # Only the ECS scripts pause and tear down; ec2-single would be read as an ECS deployment.
+  [ -n "$(ans TARGET)" ] || set_ans TARGET ecs
+  check_one TARGET valid_target
+  [ "$(ans TARGET)" = ecs ] || die_usage "$SUBCMD works on an ecs deployment only (ec2-single has no pause or teardown script)"
+else
+  need TARGET "what to build: ecs (ECS, several stacks) or ec2-single (one instance running Docker Compose)" ecs valid_target
+fi
 TARGET="$(ans TARGET)"
 # ec2-single hands these URLs to the instance, where they are readable in the stack's parameters
 # and the Run Command's. Checked before anything prints them, and never echoed back: the URL
@@ -331,7 +416,7 @@ else
 fi
 REGION="$(ans REGION)"; PREFIX="$(ans STACK_PREFIX)"; STACK="$PREFIX-ingress"
 [ "$TARGET" != ec2-single ] || STACK="$PREFIX"
-[ -z "$(ans PARAMS_DIR)" ] || check_one PARAMS_DIR valid_dir
+[ -n "$SUBCMD" ] || [ -z "$(ans PARAMS_DIR)" ] || check_one PARAMS_DIR valid_dir
 
 # ---- release files ----------------------------------------------------------
 mkdir -p "$HOME_DIR/bin"
@@ -377,7 +462,7 @@ fi
 ECS="$AWS_DIR/ecs"
 
 # crane is for the ECS image copy; ec2-single pulls its images on the instance.
-if [ "$TARGET" = ecs ] && ! command -v crane >/dev/null 2>&1; then
+if [ "$TARGET" = ecs ] && [ -z "$SUBCMD" ] && ! command -v crane >/dev/null 2>&1; then
   if [ ! -x "$HOME_DIR/bin/crane" ]; then
     arch="$(uname -m)"; case "$arch" in aarch64) arch=arm64 ;; esac
     want="$(crane_sha256 "$arch")"
@@ -429,6 +514,15 @@ stack_param() {
   case "$out" in ""|None) die "stack $1 has no $2" ;; esac
   printf '%s' "$out"
 }
+# stack_identity <stack>: its status, ID and last update time from one answer; the ID and the
+# time change when it is replaced or when any parameter is, and the status says whether that is
+# still going on.
+stack_identity() {
+  local out
+  out="$("${AWS[@]}" cloudformation describe-stacks --stack-name "$1" --query 'Stacks[0].[StackStatus,StackId,LastUpdatedTime]' --output text 2>&1)" \
+    || die "cannot read stack $1: $out"
+  printf '%s' "$out"
+}
 # wait_settled <stack>: a run that was cut off left the stack deploying on AWS.
 wait_settled() {
   local s i
@@ -437,7 +531,7 @@ wait_settled() {
     # REVIEW_IN_PROGRESS is a stack whose first change set was never executed: nothing to wait for.
     case "$s" in REVIEW_IN_PROGRESS) printf '%s' "$s"; return 0 ;; *_IN_PROGRESS) ;; *) printf '%s' "$s"; return 0 ;; esac
     [ "$i" != 1 ] || say "==> $1 is $s (an earlier run's deploy is still going on AWS); waiting for it"
-    sleep 10
+    sleep "${AF_STACK_POLL_SEC:-10}"
   done
   die "$1 is still $s after an hour; run this script again once it settles"
 }
@@ -472,34 +566,65 @@ ssm_secure() {
   local t; t="$(ssm_type "$1")"
   [ "$t" = SecureString ] || die "SSM $1 is ${t:-missing}, not a SecureString; fix it by hand (guide/operate/aws-ecs/install.md)"
 }
+# record_key / record_root: where the rebuild record of $STACK lives, under the name env.sh's
+# af_state_dir gives it: pause.sh and teardown.sh look for the record there. The key is the
+# profile as given, so a profile name with a slash nests, as it does for capture-env.sh.
+record_root() { printf '%s' "${AF_DEPLOY_STATE_DIR:-$HOME/.config/agent-fleet/deploy}"; }
+record_key() {
+  local key="$PROFILE.$REGION"
+  [ "$STACK" = af-ecs-ingress ] || key="$key.$STACK"
+  printf '%s' "$key"
+}
 # capture <force>: record the deployment for teardown and rebuild (capture-env.sh). It is written
 # to a directory of its own and moved over the record only when complete: capture-env.sh writes
 # in place, and a read that fails part way would leave a record with a file emptied. Until it
 # succeeds, a marker makes the next run try again.
+# It never stops the run: a failure of any step, the staging included, is a warning, and sets
+# CAPTURE_FAILED=1 for a caller that cannot go on without the record (a teardown). Every step is
+# checked on its own: wrapping the call in a condition would switch errexit off inside it.
+CAPTURE_FAILED=0
 capture() {
-  local key="$PROFILE.$REGION" root real tmp why=""
-  [ "$STACK" = af-ecs-ingress ] || key="$key.$STACK"
-  root="${AF_DEPLOY_STATE_DIR:-$HOME/.config/agent-fleet/deploy}"; real="$root/$key"
+  local key root real tmp="" why=""
+  CAPTURE_FAILED=0
+  root="$(record_root)"; key="$(record_key)"; real="$root/$key"
   # A swap cut off between its two moves leaves only the old record, under .old.
-  [ -e "$real" ] || [ ! -e "$real.old" ] || mv "$real.old" "$real"
+  [ -e "$real" ] || [ ! -e "$real.old" ] || mv "$real.old" "$real" 2>/dev/null || true
   if [ "$1" != force ] && [ -e "$real/env" ] && [ ! -e "$CAPTURE_PENDING" ]; then return 0; fi
-  : > "$CAPTURE_PENDING"
+  : > "$CAPTURE_PENDING" 2>/dev/null || why="cannot write $CAPTURE_PENDING"
   # Staged beside the record, so that publishing it is a rename: a move across file systems is
   # a copy, and one cut off part way would leave a half record under the real name.
-  mkdir -p "$root"
-  tmp="$(mktemp -d "$root/.capture.XXXXXX")"; CLEANUP+=("$tmp")
-  # The old record goes in first: capture-env.sh carries its AF_DEV_DEPLOY mark over (--force).
-  mkdir -p "$tmp/$key"; [ ! -r "$real/env" ] || cp "$real/env" "$tmp/$key/env"
-  if ! AF_DEPLOY_STATE_DIR="$tmp" "$ECS/capture-env.sh" --profile "$PROFILE" --region "$REGION" --stack "$STACK" --force </dev/null >&2; then
+  if [ -z "$why" ]; then
+    mkdir -p "$root" 2>/dev/null && tmp="$(mktemp -d "$root/.capture.XXXXXX" 2>/dev/null)" || tmp=""
+    if [ -z "$tmp" ]; then
+      why="cannot stage the record under $root"
+    else
+      CLEANUP+=("$tmp")
+      # The old record goes in first: capture-env.sh carries its AF_DEV_DEPLOY mark over (--force).
+      { mkdir -p "$tmp/$key" && { [ ! -e "$real/env" ] || cp "$real/env" "$tmp/$key/env"; }; } 2>/dev/null \
+        || why="cannot stage the record under $root"
+    fi
+  fi
+  if [ -n "$why" ]; then
+    :
+  elif ! AF_DEPLOY_STATE_DIR="$tmp" "$ECS/capture-env.sh" --profile "$PROFILE" --region "$REGION" --stack "$STACK" --force </dev/null >&2; then
     why="capture-env.sh failed"
   else
     why="$(capture_incomplete "$tmp/$key")" || why="the stack could not be read to check the record"
   fi
+  # capture-env.sh writes env afresh. A release of the NAT Elastic IP that was chosen and did not
+  # finish lives only there (teardown.sh's pending-release): dropping it would turn the next run's
+  # "carry on" into a question whose default is to keep.
+  # Only a teardown's capture does: a build's record is of a new deployment, whose teardown has
+  # chosen nothing yet.
+  if [ -z "$why" ] && [ "${2:-}" = keep-pending ] && [ -r "$real/env" ] && grep -qx 'AF_NAT_EIP_FATE=pending-release' "$real/env"; then
+    grep '^AF_NAT_EIP_' "$real/env" >> "$tmp/$key/env" || why="cannot carry the pending NAT Elastic IP release into the record"
+  fi
   if [ -z "$why" ]; then
-    rm -rf "$real.old"
-    [ ! -e "$real" ] || mv "$real" "$real.old"
-    mv "$tmp/$key" "$real"; rm -rf "$real.old" "$CAPTURE_PENDING"
-  else
+    { mkdir -p "${real%/*}" && rm -rf "$real.old" && { [ ! -e "$real" ] || mv "$real" "$real.old"; } && mv "$tmp/$key" "$real" && rm -rf "$real.old" "$CAPTURE_PENDING"; } 2>/dev/null \
+      || why="cannot publish the record in $real"
+  fi
+  if [ -n "$why" ]; then
+    CAPTURE_FAILED=1
     say "WARNING: the deployment was not recorded ($why); run this script again to retry (the record in $real is unchanged)"
   fi
 }
@@ -774,6 +899,171 @@ awk "
 " "$log"
 echo "AF-LOG=$log"
 exit "$rc"'
+
+# ---- pause / resume / teardown ----------------------------------------------
+# The bundle's own scripts do the work (the order of the waits and of the deletions lives there);
+# this only brings them the bundle, the profile and the stack, and makes the rebuild record that a
+# teardown cannot do without.
+if [ -n "$SUBCMD" ]; then
+  for f in pause.sh teardown.sh capture-env.sh; do
+    [ -x "$ECS/$f" ] || die "agent-fleet $VER has no $f; use a newer AF_VERSION"
+  done
+  # A bundle from before the NAT Elastic IP choice has no such flags: its teardown.sh stops on an
+  # unknown argument. Keeping is what it always did, so the flags are simply not passed; releasing
+  # cannot be done by it, and that is said before anything is changed.
+  NAT_FLAGS=1
+  if [ "$SUBCMD" = teardown ] && ! grep -q -e '--release-nat-eip' "$ECS/teardown.sh"; then
+    NAT_FLAGS=0
+    [ "$LC_NAT_EIP" != release ] || die_usage "agent-fleet $VER's teardown.sh cannot release the NAT Elastic IP; use a newer AF_VERSION. Nothing was changed"
+  fi
+  # crane, fetched by an earlier build, tells capture-env.sh and teardown.sh whether the images
+  # can still be had from GHCR; without it the answer is always "unknown".
+  [ ! -x "$HOME_DIR/bin/crane" ] || command -v crane >/dev/null 2>&1 || { PATH="$HOME_DIR/bin:$PATH"; export PATH; }
+  # A teardown that was confirmed leaves this behind until teardown.sh has finished. A run that
+  # finds the ingress stack gone carries on only for it: a record alone proves nothing about what
+  # is deleted now (another deployment may have been built since, in this account or another).
+  TEARDOWN_MARK="$STATE_DIR/$ACCOUNT-$REGION-$STACK.teardown"
+  st="$(stack_status "$STACK")"
+  # A deletion in flight is waited for: pause.sh and teardown.sh read a stack in DELETE_IN_PROGRESS
+  # as live, and one that finishes between their reads would leave them with nothing.
+  if [ "$SUBCMD" = teardown ] && [ "$st" = DELETE_IN_PROGRESS ]; then st="$(wait_settled "$STACK")"; fi
+  # kind: live (a deployment to read), partial (a deletion that failed, the stacks half gone) or
+  # gone (nothing live: an earlier teardown's leftovers).
+  case "$st" in
+    ""|REVIEW_IN_PROGRESS) kind=gone ;;
+    *_IN_PROGRESS) die "$STACK is $st (a deploy or a deletion is still going on AWS); run this again once it settles" ;;
+    DELETE_FAILED) kind=partial ;;
+    DELETE_COMPLETE) kind=gone ;;
+    *) kind=live ;;
+  esac
+  rec="$(record_root)/$(record_key)"
+  fqdn=""
+  # What the confirmation is about is fixed before anything is shown: the stack as it is now (its
+  # ID and last update, read ahead of its FQDN), or that it is gone.
+  sid0=""
+  if [ "$SUBCMD" = teardown ] && [ "$kind" != gone ]; then
+    sid0="$(stack_identity "$STACK")"
+    case "${sid0%%[[:space:]]*}" in *_IN_PROGRESS) die "$STACK is ${sid0%%[[:space:]]*} (a deploy started meanwhile); run this again once it settles" ;; esac
+  fi
+  if [ "$SUBCMD" != teardown ]; then
+    case "$kind" in
+      gone) die "$STACK does not exist in account $ACCOUNT, $REGION. A deployment that was torn down is built again by running this script without a subcommand" ;;
+      partial) die "$STACK is $st; there is nothing to $SUBCMD" ;;
+    esac
+  fi
+  case "$kind" in
+    live|partial) fqdn="$(stack_param "$STACK" Fqdn)" ;;
+    gone)
+      [ -r "$TEARDOWN_MARK" ] && [ -r "$rec/params/30-ingress" ] \
+        || die "nothing to tear down: $STACK is ${st:-absent} in account $ACCOUNT, $REGION, and no teardown of it is waiting to be finished here"
+      fqdn="$(head -n 1 "$TEARDOWN_MARK")"
+      say "==> $STACK is ${st:-gone}; carrying on with the teardown an earlier run began" ;;
+  esac
+  # Only what the confirmation needs: something to type, in one piece. The stack's own value is
+  # taken as it is (a name in punycode, xn--p1ai, is a valid one).
+  { [ -n "$fqdn" ] && [[ "$fqdn" != *[[:space:][:cntrl:]]* ]]; } || die "no usable FQDN for $STACK (${fqdn:-none}); nothing was changed"
+  say "==> $SUBCMD $fqdn ($STACK) in account $ACCOUNT, region $REGION"
+
+  # The record a rebuild needs. It is missing once CloudShell has reclaimed the home directory;
+  # made again here from the live stacks, which also tells pause.sh and teardown.sh where it is. A
+  # teardown makes it fresh and stops without one: the parameters are unreadable after the delete.
+  # A half-deleted deployment cannot be read again: its earlier record is what there is.
+  case "$SUBCMD:$kind" in
+    pause:live) capture missing ;;
+    teardown:live) capture force keep-pending ;;
+    teardown:partial|teardown:gone)
+      [ -r "$rec/params/30-ingress" ] || die "$STACK is ${st:-gone} and there is no record of it under $rec to carry on from" ;;
+  esac
+  [ "$SUBCMD:$CAPTURE_FAILED" != teardown:1 ] \
+    || die "the rebuild record could not be made, and the parameters are unreadable once the stacks are gone. Nothing was deleted; fix the error above and run this again"
+
+  cmd=("$ECS/pause.sh" --profile "$PROFILE" --region "$REGION" --stack "$STACK")
+  case "$SUBCMD" in
+    pause)
+      [ "$LC_FAST" = 0 ] || cmd+=(--fast)
+      [ "$LC_KEEP_DB" = 0 ] || cmd+=(--keep-db)
+      [ "$LC_KEEP_NAT" = 0 ] || cmd+=(--keep-nat) ;;
+    resume) cmd+=(--up) ;;
+    teardown)
+      cmd=("$ECS/teardown.sh" --profile "$PROFILE" --region "$REGION" --stack "$STACK")
+      [ "$LC_PURGE_RETAINED" = 0 ] || cmd+=(--purge-retained)
+      [ "$LC_PURGE_SECRETS" = 0 ] || cmd+=(--purge-secrets)
+      if [ "$NAT_FLAGS" = 1 ]; then
+        [ "$LC_NAT_EIP" != keep ] || cmd+=(--keep-nat-eip)
+        [ "$LC_NAT_EIP" != release ] || cmd+=(--release-nat-eip)
+      fi ;;
+  esac
+
+  if [ "$LC_YES" = 1 ] && [ "$SUBCMD" = teardown ]; then
+    if have_tty; then
+      # The inventory and the plan come first: the warnings in them (an image only ECR still
+      # holds) are what the FQDN is typed against. The stack is read before and after: a run of
+      # teardown.sh reads its settings afresh, and what it deletes must be what was shown.
+      plan_rc=0
+      plan_out="$("${cmd[@]}" </dev/null)" || plan_rc=$?
+      printf '%s\n' "$plan_out"
+      [ "$plan_rc" = 0 ] || { say "==> the plan could not be shown (exit $plan_rc); nothing was deleted"; exit 1; }
+      say ""
+      say "This deletes $fqdn ($STACK) in account $ACCOUNT, $REGION, and the contents of every home. It cannot be undone."
+      printf 'Type the FQDN to go on: ' >&2
+      if [ "$INTERACTIVE" = 1 ]; then IFS= read -r -u 3 typed || die "no answer on the terminal"
+      else IFS= read -r typed < "$TTY" || die "no answer on the terminal"; fi
+      [ "$typed" = "$fqdn" ] || die "'$typed' is not $fqdn; nothing was deleted"
+      # The plan above names the address. teardown.sh runs with no stdin here, so it cannot ask
+      # this itself; keeping is what loses nothing a rebuild wants back, and the answer for no terminal.
+      # A release chosen on an earlier run that did not finish is carried on by teardown.sh itself
+      # (pending-release in the record): asking again could overwrite it with "keep".
+      # teardown.sh says so in its plan, having checked that the choice is for this very deployment
+      # (a release chosen for an earlier one built over the same address is not carried on).
+      nat_pending=0
+      case "$plan_out" in *"the release chosen on the earlier run is carried on"*) nat_pending=1 ;; esac
+      if [ "$LC_NAT_EIP" = ask ] && [ "$nat_pending" = 1 ]; then
+        say "(the release of the NAT Elastic IP chosen on the earlier run is carried on)"
+      elif [ "$LC_NAT_EIP" = ask ] && [ "$NAT_FLAGS" = 1 ]; then
+        printf 'Keep the NAT gateway'"'"'s Elastic IP (the egress address), so a rebuild uses it again? [Y/n]: ' >&2
+        nat_answer=""
+        if [ "$INTERACTIVE" = 1 ]; then IFS= read -r -u 3 nat_answer || die "no answer on the terminal"
+        else IFS= read -r nat_answer < "$TTY" || die "no answer on the terminal"; fi
+        case "$nat_answer" in n|N|no|NO|No) cmd+=(--release-nat-eip) ;; *) cmd+=(--keep-nat-eip) ;; esac
+      fi
+    else
+      say "(no terminal to ask on: --yes is taken as the confirmation)"
+    fi
+    # Just before the delete, whatever confirmed it (a typed name, or --yes alone): the stack is the
+    # one that was read, and nothing is going on in it. A read that fails stops the run: only an
+    # answer that says "does not exist" is a stack that is gone.
+    if [ "$kind" = gone ]; then
+      now="$(stack_status "$STACK")"
+      [ -z "$now" ] || die "$STACK exists again; nothing was deleted. Run this again to see the new plan"
+    else
+      now="$(stack_identity "$STACK")"
+      [ "$now" = "$sid0" ] \
+        || die "$STACK changed while you were asked (replaced, updated or deploying); nothing was deleted. Run this again to see the new plan"
+    fi
+    printf '%s\n' "$fqdn" > "$TEARDOWN_MARK"
+  fi
+  [ "$LC_YES" = 0 ] || cmd+=(--yes)
+  rc=0
+  "${cmd[@]}" </dev/null || rc=$?
+  if [ "$rc" != 0 ]; then
+    say ""
+    say "==> $SUBCMD stopped with exit $rc. Run the same command again: it carries on from what AWS holds now."
+    exit "$rc"
+  fi
+  case "$SUBCMD" in
+    pause)
+      if [ "$LC_YES" = 1 ]; then say "==> paused. Run this script with resume to bring it back."
+      else say "(plan only: add --yes to pause)"; fi ;;
+    resume) say "==> resumed: https://$fqdn" ;;
+    teardown)
+      if [ "$LC_YES" = 1 ]; then
+        rm -f "$TEARDOWN_MARK"
+        say "==> torn down. What a rebuild needs is recorded in $rec."
+        say "    To build it again, run this script without a subcommand (it asks its questions again), or see \"Rebuild from the record in CloudShell\" in guide/operate/aws-ecs/lifecycle.md."
+      else say "(plan only: add --yes to delete)"; fi ;;
+  esac
+  exit 0
+fi
 
 # ---- ec2-single: one instance running the Docker Compose edition -------------
 # One stack (deploy/aws/ec2-single/cfn.yaml). Its first boot installs the release with
@@ -1127,7 +1417,9 @@ case "$status" in
     # The marker counts only for the stack it was written for (a stack deleted and built again
     # under the same name is another deployment), and never overrides the version order.
     pending=""
-    if read -r pv pid < "$UPGRADING" 2>/dev/null && [ "$pid" = "$stack_id" ]; then pending="$pv"; fi
+    # Test readability first: the shell reports a failed `<` before a trailing `2>/dev/null` takes
+    # effect, so a missing marker (the normal case) would print "No such file" on every re-run.
+    if [ -r "$UPGRADING" ] && read -r pv pid < "$UPGRADING" && [ "$pid" = "$stack_id" ]; then pending="$pv"; fi
     ! ver_gt "$cur" "$VER" || die "$STACK runs $cur, which is newer than $VER; going back means restoring a backup (guide/operate/run/upgrade.md)"
     if [ "$cur" = "$VER" ] && [ "$pending" != "$VER" ]; then
       say "==> $STACK already runs $VER"
@@ -1150,6 +1442,12 @@ case "$status" in
     # digest: a tag pushed by hand, or a GHCR tag moved under a running copy, is refused.
     # crane keeps the multi-architecture index (a docker pull and push would keep one).
     ecr="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
+    # The token goes to a private DOCKER_CONFIG that cleanup removes: `crane auth login` would
+    # otherwise leave it in ~/.docker/config.json, valid for 12 hours. The user's own file is
+    # copied in so a GHCR login of theirs still works.
+    dcfg="$(mktemp -d)"; CLEANUP+=("$dcfg"); chmod 700 "$dcfg"
+    [ ! -f "${DOCKER_CONFIG:-$HOME/.docker}/config.json" ] || cp "${DOCKER_CONFIG:-$HOME/.docker}/config.json" "$dcfg/config.json"
+    export DOCKER_CONFIG="$dcfg"
     "${AWS[@]}" ecr get-login-password | crane auth login "$ecr" -u AWS --password-stdin
     for img in control-plane workspace; do
       src="ghcr.io/k-k1/agent-fleet/$img"; dst="$ecr/af-$img:$VER"
@@ -1186,6 +1484,15 @@ esac
 # ---- first build: the parameter directory -----------------------------------
 grep -q -- '--params-dir' "$ECS/standup.sh" \
   || die "agent-fleet $VER cannot build a new deployment from this script (its standup.sh has no --params-dir); use a newer AF_VERSION"
+# set_kv <file> <key> <value>: replace the key's line, or add it.
+set_kv() {
+  if grep -q "^$2=" "$1"; then
+    awk -v k="$2" -v v="$3" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$1" > "$1.new" && mv "$1.new" "$1"
+  else
+    printf '%s=%s\n' "$2" "$3" >> "$1"
+  fi
+}
+del_kv() { awk -v k="$2" 'index($0, k "=") != 1' "$1" > "$1.new" && mv "$1.new" "$1"; }
 FRESH=0
 PDIR="$(ans PARAMS_DIR)"
 if [ -n "$PDIR" ]; then
@@ -1219,15 +1526,6 @@ else
     rm -f "$PDIR.tmp/README.md"
     printf 'AF_STACK_NETWORK=%s-network\nAF_STACK_DATA=%s-data\nAF_STACK_PLATFORM=%s-platform\n' \
       "$PREFIX" "$PREFIX" "$PREFIX" > "$PDIR.tmp/env"
-    # set_kv <file> <key> <value>: replace the key's line, or add it.
-    set_kv() {
-      if grep -q "^$2=" "$1"; then
-        awk -v k="$2" -v v="$3" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$1" > "$1.new" && mv "$1.new" "$1"
-      else
-        printf '%s=%s\n' "$2" "$3" >> "$1"
-      fi
-    }
-    del_kv() { awk -v k="$2" 'index($0, k "=") != 1' "$1" > "$1.new" && mv "$1.new" "$1"; }
     p30="$PDIR.tmp/params/30-ingress"
     set_kv "$p30" Fqdn "$fqdn"
     set_kv "$p30" HostedZoneId "$(ans ZONE)"
@@ -1307,6 +1605,81 @@ else
 fi
 FQDN="$(pval 30-ingress Fqdn)"
 SSM_PREFIX="$(pval 30-ingress SsmPrefix)"; : "${SSM_PREFIX:=/af-cp}"
+
+# ---- the NAT Elastic IP a teardown kept ---------------------------------------
+# 00-network allocates a NAT Elastic IP when NatEipAllocationId is empty, and that address is
+# Retain: it outlives the stack. The answers directory this script continues from has it empty, and
+# the rebuild record (capture-env.sh's, completed by teardown.sh) is where the kept one is named,
+# so without this every rebuild took one more address, left the kept one unattached and billed,
+# and changed the egress IP customers allow-list.
+# What 00-network is given is decided afresh on every run, from the one source that is true then:
+#   - no network stack yet: the record's address, if it is still allocated and unattached;
+#   - a network stack: what that stack was built with. standup.sh deploys 00-network again, and an
+#     empty value on a stack built with an address would replace its NAT gateway.
+# A value the operator put in the answers is theirs and stays; one this function put there is
+# recognised by the marker file, which holds the value in the answers and, while a change is under
+# way, the one it is changing to (written before the answers are, so a run cut off in between leaves
+# nothing that looks like the operator's). An id this function wrote long ago is not remembered: an
+# operator who puts it back by hand is the operator.
+reuse_nat_eip() {
+  local net net_st rec eip="" cur mark row ip="" assoc
+  [ -z "$(ans PARAMS_DIR)" ] || return 0     # a directory the operator brought decides for itself
+  net=""
+  [ ! -r "$PDIR/env" ] || net="$(sed -n 's/^AF_STACK_NETWORK=//p' "$PDIR/env" | tail -1)"
+  net="${net%\"}"; net="${net#\"}"; net="${net%\'}"; net="${net#\'}"
+  : "${net:=af-ecs-network}"
+  # Its own statement: stack_status dies on a read that fails, and inside case "$(...)" that exit
+  # status would be dropped and read as "no such stack".
+  net_st="$(stack_status "$net")"
+  mark="$PDIR/.nat-eip-from-record"
+  cur="$(pval 00-network NatEipAllocationId)"
+  if [ -n "$cur" ] && ! grep -qxF -- "$cur" "$mark" 2>/dev/null; then return 0; fi
+  case "$net_st" in
+    ""|REVIEW_IN_PROGRESS|DELETE_COMPLETE)
+      rec="$(record_root)/$(record_key)"
+      [ ! -r "$rec/params/00-network" ] || eip="$(sed -n 's/^NatEipAllocationId=//p' "$rec/params/00-network" | tail -1)"
+      if [ -n "$eip" ]; then
+        if ! row="$("${AWS[@]}" ec2 describe-addresses --allocation-ids "$eip" --query 'Addresses[0].[PublicIp,AssociationId]' --output text 2>&1)"; then
+          case "$row" in
+            *"(InvalidAllocationID.NotFound)"*) say "==> the NAT Elastic IP $eip in the rebuild record has been released: 00-network allocates a new address" ;;
+            *) die "cannot read the NAT Elastic IP $eip named in $rec/params/00-network: $row. A rebuild must not pick another address unnoticed: fix the access (ec2:DescribeAddresses), or delete the NatEipAllocationId line there to build with a new one" ;;
+          esac
+          eip=""
+        else
+          IFS=$'\t' read -r ip assoc <<< "$(printf '%s\n' "$row" | tail -1)"
+          if [ "$assoc" != None ] && [ -n "$assoc" ]; then
+            say "==> the NAT Elastic IP $ip ($eip) in the rebuild record is in use ($assoc): 00-network allocates a new address"
+            eip=""
+          else
+            say "==> reusing the NAT Elastic IP $ip ($eip) the last teardown kept: the egress address stays the same"
+          fi
+        fi
+      else
+        say "==> no rebuild record names a NAT Elastic IP: 00-network allocates a new address"
+      fi ;;
+    *)
+      eip="$("${AWS[@]}" cloudformation describe-stacks --stack-name "$net" --query "Stacks[0].Parameters[?ParameterKey=='NatEipAllocationId'].ParameterValue" --output text 2>&1)" \
+        || die "cannot read NatEipAllocationId of stack $net: $eip"
+      case "$eip" in None) eip="" ;; esac ;;
+  esac
+  # The marker is replaced whole and only when it was written in full: a marker cut short would make
+  # an id this function wrote look like the operator's, and a stale one would be handed to CloudFormation.
+  mark_write() {
+    local v
+    : > "$mark.new" || return 1
+    for v in "$@"; do
+      [ -z "$v" ] || printf '%s\n' "$v" >> "$mark.new" || return 1
+    done
+    mv -f "$mark.new" "$mark"
+  }
+  if [ "$eip" != "$cur" ]; then
+    mark_write "$cur" "$eip" || die "cannot write $mark; nothing was changed"
+    set_kv "$PDIR/params/00-network" NatEipAllocationId "$eip"
+  fi
+  # Settled: the marker names what the answers hold now, and only that.
+  if [ -n "$eip" ]; then mark_write "$eip" || die "cannot write $mark"; else rm -f "$mark"; fi
+}
+reuse_nat_eip
 
 # ---- the secrets SSM has to hold before the build ---------------------------
 put_keys
