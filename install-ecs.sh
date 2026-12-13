@@ -92,11 +92,17 @@
 #   AF_INSTALL_PERSISTENCE   retain (default: the data outlives the stacks) | delete
 #   AF_INSTALL_POOL          1: run workspaces on the EC2 slot pool (ecs-ec2); default 0
 #   AF_INSTALL_INSTANCE_TYPE ec2-single: t3.medium | t3.large (default) | t3.xlarge | t3.2xlarge
+#                            (x86_64), or t4g with the same sizes (Graviton, arm64)
 #   AF_INSTALL_DATA_SNAPSHOT ec2-single: build the data volume from this snapshot (snap-...); its
 #                            deployment starts with its own .env, and no secrets are written
 #   AF_INSTALL_BUNDLE_REVIEWED  ec2-single: 1 lets an upgrade go on when the release changes the
 #                            compose files (update.sh --bundle-reviewed); otherwise it stops
 #                            before anything is changed and lists the differences
+#   AF_INSTALL_MCP_CATALOG   ecs: on | off, the Control Plane's MCP catalog (ADR 0150; on when
+#                            unset). An upgrade passes it to update.sh --mcp-catalog, so off takes
+#                            effect with the new version, and a first build from answers writes
+#                            McpCatalog to params/30-ingress; later updates keep the stack's value.
+#                            ec2-single: set AF_MCP_CATALOG in the instance's .env instead
 #   AF_INSTALL_YES           1: build or upgrade without the last confirmation
 #   AF_INSTALL_REPLACE_SECRET  1: with fresh answers, replace an IdP client secret SSM already
 #                            holds (by default it is kept, and a different given value stops)
@@ -141,7 +147,7 @@ crane_sha256() {
   esac
 }
 
-INSTALL_KEYS="TARGET INSTANCE_TYPE BUNDLE_REVIEWED DATA_SNAPSHOT REGION STACK_PREFIX PARAMS_DIR FQDN ZONE ADMIN ALLOWED IDP GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET OIDC_ID OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_TRUST PERSISTENCE POOL YES REPLACE_SECRET"
+INSTALL_KEYS="TARGET INSTANCE_TYPE BUNDLE_REVIEWED DATA_SNAPSHOT REGION STACK_PREFIX PARAMS_DIR FQDN ZONE ADMIN ALLOWED IDP GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET OIDC_ID OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_TRUST PERSISTENCE POOL MCP_CATALOG YES REPLACE_SECRET"
 VMSG=""
 INTERACTIVE=0
 
@@ -188,7 +194,9 @@ load_answers_file() {
 }
 any_answer_given() {
   local k
-  for k in $INSTALL_KEYS; do [ -z "$(ans "$k")" ] || return 0; done
+  # MCP_CATALOG is a setting that rides along with any run, not an answer to the questions: alone,
+  # it must not turn a run at a terminal into an unattended one (which then needs AF_INSTALL_YES).
+  for k in $INSTALL_KEYS; do [ "$k" = MCP_CATALOG ] || [ -z "$(ans "$k")" ] || return 0; done
   return 1
 }
 
@@ -258,8 +266,17 @@ valid_compose_oidc_id() { [[ "$1" =~ ^[a-z][a-z0-9]*$ ]] || { VMSG="lower case l
 valid_trust() { case "$1" in issuer|email_verified) ;; *) VMSG="choose issuer or email_verified"; return 1 ;; esac; }
 valid_persistence() { case "$1" in retain|delete) ;; *) VMSG="choose retain or delete"; return 1 ;; esac; }
 valid_flag() { case "$1" in 0|1) ;; *) VMSG="must be 0 or 1"; return 1 ;; esac; }
+valid_on_off() { case "$1" in on|off) ;; *) VMSG="choose on or off"; return 1 ;; esac; }
 valid_target() { case "$1" in ecs|ec2-single) ;; *) VMSG="choose ecs or ec2-single"; return 1 ;; esac; }
-valid_instance_type() { case "$1" in t3.medium|t3.large|t3.xlarge|t3.2xlarge) ;; *) VMSG="choose t3.medium, t3.large, t3.xlarge or t3.2xlarge"; return 1 ;; esac; }
+valid_instance_type() { case "$1" in t3.medium|t3.large|t3.xlarge|t3.2xlarge|t4g.medium|t4g.large|t4g.xlarge|t4g.2xlarge) ;; *) VMSG="choose t3.medium, t3.large, t3.xlarge, t3.2xlarge, or the same size of t4g (arm64)"; return 1 ;; esac; }
+# template_offers <type>: whether the bundle's template lists it under InstanceType. The script is
+# newer than the bundle it may be run against, and create-stack refuses an unlisted value only
+# after the secrets are written.
+template_offers() {
+  awk -v t="$1" '/^  [A-Za-z0-9]+:/ { inside = ($1 == "InstanceType:") }
+    inside && $1 == "AllowedValues:" { sub(/[ \t]#.*/, ""); gsub(/[][,]/, " "); for (i = 2; i <= NF; i++) if ($i == t) found = 1 }
+    END { exit !found }' "$CFN"
+}
 valid_dir() { [ -d "$1" ] && [ -r "$1/params/30-ingress" ] || { VMSG="'$1' is not a directory laid out like deploy/aws/ecs/example/ (no params/30-ingress)"; return 1; }; }
 
 check_one() { # check_one <KEY> <validator>: validate a given answer
@@ -434,6 +451,10 @@ fi
 REGION="$(ans REGION)"; PREFIX="$(ans STACK_PREFIX)"; STACK="$PREFIX-ingress"
 [ "$TARGET" != ec2-single ] || STACK="$PREFIX"
 [ -n "$SUBCMD" ] || [ -z "$(ans PARAMS_DIR)" ] || check_one PARAMS_DIR valid_dir
+if [ -n "$(ans MCP_CATALOG)" ]; then
+  check_one MCP_CATALOG valid_on_off
+  [ "$TARGET" = ecs ] || die_usage "AF_INSTALL_MCP_CATALOG is for an ecs deployment; on ec2-single set AF_MCP_CATALOG in the instance's .env"
+fi
 
 # ---- release files ----------------------------------------------------------
 mkdir -p "$HOME_DIR/bin"
@@ -673,12 +694,18 @@ capture_incomplete() {
     fi
   done
 }
-summary() {
+console_summary() {
   local fqdn="$1"
   cat <<SUMMARY
 
 ==> Console:      https://$fqdn
     Redirect URI: https://$fqdn/oauth2/callback   (register it with your IdP client if you have not)
+    After the first build, sign in as the administrator. In the account menu, open Tenant settings > Operations > Members > Add member.
+SUMMARY
+}
+summary() {
+  console_summary "$1"
+  cat <<SUMMARY
     Run this script again to continue an interrupted build or, with a newer AF_VERSION, to upgrade.
 SUMMARY
 }
@@ -778,6 +805,22 @@ need_zone() {
     case ".$fqdn" in *".$zn") [ "${#zn}" -le "${#zname}" ] || { zone="${zid##*/}"; zname="$zn"; } ;; esac
   done <<< "$zones"
   need ZONE "the Route 53 hosted zone ID for $fqdn${zname:+ (found: $zname)}" "$zone" valid_zone
+}
+# dns_conflict <fqdn> <zone name, with its trailing dot> <records, one "name<TAB>type" per line>:
+# prints the type of a record at <fqdn> that the stack's A record cannot sit beside and returns 0;
+# returns 1 when there is none. An A or a CNAME always collides. An NS does only below the zone's
+# apex, where it is a delegation that hides the new record. The apex's own NS and SOA, and a TXT,
+# MX or AAAA, sit beside an A: a zone's own name is a valid Console name.
+dns_conflict() {
+  local fqdn="${1,,}" zname="${2,,}" name type
+  while read -r name type; do
+    [ "${name,,}" = "$fqdn." ] || continue
+    case "$type" in
+      A|CNAME) printf '%s\n' "$type"; return 0 ;;
+      NS) [ "$fqdn." = "$zname" ] || { printf 'NS\n'; return 0; } ;;
+    esac
+  done <<< "$3"
+  return 1
 }
 STATE_DIR="$HOME_DIR/state"; mkdir -p "$STATE_DIR"
 # An upgrade is finished when update.sh exits 0. It moves the ingress stack's ImageTag before
@@ -1225,10 +1268,8 @@ if [ "$TARGET" = ec2-single ]; then
     [ -z "$d" ] || [ "$d" = "$2" ] || die "the deployment on $1 serves $d (PUBLIC_DOMAIN in its .env), not $2. For a restore under a new name: in a shell on it, set PUBLIC_DOMAIN=$2 and PUBLIC_BASE_URL=https://$2 in /srv/agent-fleet/current/.env (sudo), run sudo systemctl restart agent-fleet-boot, register https://$2/oauth2/callback with the IdP client, then run this script again"
   }
   ec2_summary() {
+    console_summary "$1"
     cat <<SUMMARY
-
-==> Console:      https://$1
-    Redirect URI: https://$1/oauth2/callback   (register it with your IdP client if you have not)
     A shell on the instance: $AWS_SHOWN ssm start-session --target $2
     Run this script again with a newer AF_VERSION to upgrade.
 SUMMARY
@@ -1311,6 +1352,19 @@ SUMMARY
       die "$STACK is $status; settle it in the CloudFormation console and run this script again" ;;
   esac
 
+  # The template takes no VPC or subnet: the security group and the instance go into the region's
+  # default VPC. Without one the stack rolls back at its first resource, after every question and
+  # the confirmation, so it is looked for before either. An account set up with AWS Control Tower
+  # has it removed in the regions Control Tower governs.
+  dvpc="$("${AWS[@]}" ec2 describe-vpcs --filters Name=is-default,Values=true \
+    --query 'Vpcs[0].VpcId' --output text 2>&1)" || die "cannot look for the default VPC of $REGION: $dvpc"
+  case "$dvpc" in
+    vpc-*) ;;
+    *) die "$REGION has no default VPC, and ec2-single builds into it (an account set up with AWS Control Tower has it removed). Create it, which costs nothing:
+  $AWS_SHOWN ec2 create-default-vpc
+or build in a region that has one, or build ecs, which creates its own VPC. Then run this again" ;;
+  esac
+
   # A first build. The answers become the stack's parameters, so a re-run reads them back
   # from the stack, never from a file. Every answer is checked as install-compose.sh will
   # check it on the instance, before anything is written: a refusal there comes after the
@@ -1324,10 +1378,15 @@ SUMMARY
   read -r zname zpriv <<< "$zinfo"
   [ "$zpriv" = False ] || die "hosted zone $ZONE ($zname) is private; the Console's name has to be in a public zone"
   case ".$FQDN." in *".$zname") ;; *) die "$FQDN is not in the zone $zname" ;; esac
-  # A record of that name belongs to something else: the stack would roll back on it.
-  rec="$("${AWS[@]}" route53 list-resource-record-sets --hosted-zone-id "$ZONE" --start-record-name "$FQDN" \
-    --max-items 1 --query 'ResourceRecordSets[0].[Name,Type]' --output text 2>&1)" || die "cannot read the records of $zname: $rec"
-  case "$rec" in "$FQDN."[[:space:]]*) die "$FQDN already has a DNS record ($rec) in $zname; choose another name" ;; esac
+  # A record the stack's own A record cannot sit beside would roll the stack back (dns_conflict).
+  # The records of one name are listed together, so the window starts at the name. It holds 100
+  # records: a name with more record sets than that (routing policies) is checked only in part.
+  recs="$("${AWS[@]}" route53 list-resource-record-sets --hosted-zone-id "$ZONE" --start-record-name "$FQDN" \
+    --max-items 100 --query 'ResourceRecordSets[].[Name,Type]' --output text 2>&1)" || die "cannot read the records of $zname: $recs"
+  if rtype="$(dns_conflict "$FQDN" "$zname" "$recs")"; then
+    [ "$rtype" != NS ] || rtype="NS, a delegation"
+    die "$FQDN already has a DNS record ($rtype) in $zname; choose another name"
+  fi
   need ADMIN "first administrator's address(es), comma-separated" "" valid_emails
   need ALLOWED "who may sign in: addresses and/or domains, comma-separated" "$(ans ADMIN)" valid_allowed
   admin_covered "$(ans ADMIN)" "$(ans ALLOWED)" || die_usage "AF_INSTALL_ALLOWED: $VMSG"
@@ -1349,7 +1408,9 @@ SUMMARY
   fi
   [ -z "$(ans "$secret_key")" ] || check_one "$secret_key" valid_compose_secret
   need PERSISTENCE "keep the data volume when the stack is deleted (retain) or not (delete)" retain valid_persistence
-  need INSTANCE_TYPE "instance type" t3.large valid_instance_type
+  need INSTANCE_TYPE "instance type (t3: x86_64, t4g: Graviton/arm64)" t3.large valid_instance_type
+  template_offers "$(ans INSTANCE_TYPE)" \
+    || die "agent-fleet $VER's template does not offer $(ans INSTANCE_TYPE); choose a newer AF_VERSION, or a t3 type"
   data_size=50 snap="$(ans DATA_SNAPSHOT)"
   if [ -n "$snap" ]; then
     check_one DATA_SNAPSHOT valid_snapshot
@@ -1465,6 +1526,14 @@ case "$status" in
     ! ver_gt "$cur" "$VER" || die "$STACK runs $cur, which is newer than $VER; going back means restoring a backup (guide/operate/run/upgrade.md)"
     if [ "$cur" = "$VER" ] && [ "$pending" != "$VER" ]; then
       say "==> $STACK already runs $VER"
+      # The answer reaches update.sh only with an upgrade. A running version that has another value
+      # is switched by update.sh itself; never report success with the asked value not applied.
+      if [ -n "$(ans MCP_CATALOG)" ]; then
+        have_cat="$("${AWS[@]}" cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='McpCatalog'].ParameterValue" --output text 2>&1)" \
+          || die "cannot read McpCatalog of stack $STACK: $have_cat"
+        case "$have_cat" in ""|None) have_cat=on ;; esac
+        [ "$have_cat" = "$(ans MCP_CATALOG)" ] || die "$STACK runs $VER with McpCatalog=$have_cat; AF_INSTALL_MCP_CATALOG is applied only by an upgrade. To switch it now, run: $(printf 'VERSION=%q ' "$VER")${AWS_SHOWN%%aws --profile*}$(printf '%q --profile %q --region %q --stack %q --mcp-catalog %q' "$ECS/update.sh" "$PROFILE" "$REGION" "$STACK" "$(ans MCP_CATALOG)")"
+      fi
       # A first build cut off after the ingress stack was created, or an upgrade whose capture
       # failed, has no current record yet.
       capture missing
@@ -1493,21 +1562,36 @@ case "$status" in
     "${AWS[@]}" ecr get-login-password | crane auth login "$ecr" -u AWS --password-stdin
     for img in control-plane workspace; do
       src="ghcr.io/k-k1/agent-fleet/$img"; dst="$ecr/af-$img:$VER"
-      want="$(crane digest "$src:$VER")" || die "cannot read $src:$VER"
+      ref="$src:$VER"
+      if [ "$img" = workspace ] && [ -f "$ECS/env.sh" ]; then
+        ref="$(
+          # shellcheck disable=SC1091
+          . "$ECS/env.sh"
+          if declare -F af_ecs_workspace_source >/dev/null; then
+            af_ecs_workspace_source "ghcr.io/k-k1/agent-fleet" "$VER"
+          else
+            printf '%s\n' "$ref"
+          fi
+        )" || die "cannot select the ECS workspace image for $VER"
+      fi
+      want="$(crane digest "$ref")" || die "cannot read $ref"
       # ImageNotFoundException is the one answer that means "no such tag".
       if have="$("${AWS[@]}" ecr describe-images --repository-name "af-$img" --image-ids "imageTag=$VER" --query 'imageDetails[0].imageDigest' --output text 2>&1)"; then
         [ "$have" = "$want" ] || die "ECR af-$img:$VER is $have, but the release is $want; it was pushed some other way. Delete that tag, or push the release under it, and run again"
         say "    · af-$img:$VER is already in ECR ($want)"
       else
         case "$have" in *"(ImageNotFoundException) when calling the DescribeImages operation"*) ;; *) die "cannot read ECR af-$img:$VER: $have" ;; esac
-        say "    · crane copy $src@$want"
+        say "    · crane copy $src@$want (resolved from $ref)"
         crane copy "$src@$want" "$dst"
         have="$("${AWS[@]}" ecr describe-images --repository-name "af-$img" --image-ids "imageTag=$VER" --query 'imageDetails[0].imageDigest' --output text)"
         [ "$have" = "$want" ] || die "af-$img:$VER in ECR is $have after the copy, not $want"
       fi
     done
     printf '%s %s\n' "$VER" "$stack_id" > "$UPGRADING"
-    VERSION="$VER" "$ECS/update.sh" --profile "$PROFILE" --region "$REGION" --stack "$STACK" </dev/null
+    # Only when asked: without it update.sh leaves McpCatalog at the stack's value.
+    catalog_args=()
+    [ -z "$(ans MCP_CATALOG)" ] || catalog_args=(--mcp-catalog "$(ans MCP_CATALOG)")
+    VERSION="$VER" "$ECS/update.sh" --profile "$PROFILE" --region "$REGION" --stack "$STACK" ${catalog_args[@]+"${catalog_args[@]}"} </dev/null
     # The rebuild record has to name the new tag: a teardown empties ECR, and a rebuild from the
     # old capture would ask for an image that is gone. The pending mark is set before the upgrade
     # marker goes, so a failed capture is retried by the next run of the same version.
@@ -1588,6 +1672,7 @@ else
       set_kv "$p30" OidcClientId "$(ans OIDC_CLIENT_ID)"
       set_kv "$p30" OidcTrust "$(ans OIDC_TRUST)"
     fi
+    [ -z "$(ans MCP_CATALOG)" ] || set_kv "$p30" McpCatalog "$(ans MCP_CATALOG)"
     set_kv "$PDIR.tmp/params/10-data" Persistence "$(ans PERSISTENCE)"
     if [ "$(ans POOL)" = 1 ]; then
       cp "$PDIR.tmp/optional/40-ec2-pool" "$PDIR.tmp/params/40-ec2-pool"
@@ -1622,6 +1707,13 @@ if [ "$FRESH" = 0 ]; then
     fi
     [ "$v" = "$saved" ] || die "AF_INSTALL_$k is $v, but $PDIR has ${saved:-none}. Delete $PDIR to answer again, or give the saved value"
   done
+  # The build takes McpCatalog from the directory (unset there is the template's on), so an answer
+  # that differs would be dropped without a word: stop, and say which file to change.
+  if [ -n "$(ans MCP_CATALOG)" ]; then
+    saved="$(pval 30-ingress McpCatalog)"; : "${saved:=on}"
+    [ "$(ans MCP_CATALOG)" = "$saved" ] \
+      || die "AF_INSTALL_MCP_CATALOG is $(ans MCP_CATALOG), but $PDIR/params/30-ingress has McpCatalog=$saved (no line means on). Set McpCatalog=$(ans MCP_CATALOG) in that file and run again"
+  fi
 fi
 pst="$(stack_status "$platform")"
 if [ -z "$pst" ] || [ "$pst" = REVIEW_IN_PROGRESS ]; then
