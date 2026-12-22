@@ -34,6 +34,17 @@ console/vendor/drawio/viewer-static.min.js and shipped inside the Console bundle
   Source: https://github.com/jgraph/drawio
 
 --------------------------------------------------------------------------------
+This product bundles Liberation Sans 2.1.5, served by the Console's PDF pane as the font for
+Helvetica / Arial text in PDFs that do not embed one. The four files are vendored unmodified at
+console/vendor/liberation-sans/:
+
+  Liberation Sans — Copyright (c) 2012 Red Hat, Inc. (with Reserved Font Name Liberation);
+  digitized data copyright (c) 2010 Google Corporation. Licensed under the SIL Open Font
+  License, Version 1.1. Full text: console/vendor/liberation-sans/LICENSE
+  Version, checksums and update procedure: console/vendor/liberation-sans/README.md
+  Source: https://github.com/liberationfonts/liberation-fonts
+
+--------------------------------------------------------------------------------
 This product bundles icon artwork inside the Console bundle. Only the icons actually
 referenced are vendored, not the upstream sets; the per-file mapping and notes are in
 the ATTRIBUTION.md beside each folder:
@@ -64,7 +75,8 @@ likewise NOT bundled, and is not boot-installed either: at ~299MB it is fetched
 from Meta's own release channel only when a user asks for it, into that user's
 home (`workspace-agent install-muse`). The Kiro CLI (Amazon), though not
 proprietary in the same sense, is fetched the same on-demand way for the same
-size reason.
+size reason. The distributed image also fetches Grok Build on demand from its
+official release channel (`workspace-agent install-grok`).
 
 Base system and utilities (Debian GNU/Linux, via the node:24-trixie-slim Workspace base):
   Debian packages under their respective licenses, including:
@@ -103,6 +115,31 @@ from the official registries in the lean distribution variant):
   OpenAI Codex CLI (@openai/codex) — Apache-2.0 (https://github.com/openai/codex)
   opencode (opencode-ai) — MIT License (https://github.com/sst/opencode)
   rtk (the Apache-2.0 edition, rtk-oss) — Apache-2.0 (https://github.com/rtk-ai/rtk)
+
+--------------------------------------------------------------------------------
+Go modules linked into the Go binaries built for the distribution (af-cp,
+workspace-agent, and the CLIs the Workspace image builds from source: bkt, tea, jira,
+gitleaks) are under their own licenses. Each binary's modules, with version, license
+and copyright notice, are listed in modules.tsv beside the full license and NOTICE
+texts, at /usr/local/share/doc/<binary>/licenses/ in the container images and the
+native rootfs, and at share/doc/af-cp/licenses/ in the native package. The Workspace SSH
+helper (af-ssh-helper) ships from its own release, as bare binaries: the same list and the
+texts are the release file af-ssh-helper_<version>_NOTICES.txt, published beside them.
+
+--------------------------------------------------------------------------------
+Tools the Workspace image downloads as release archives (gh, glab, mcp-grafana, rtk, AWS
+CLI, AWS Session Manager Plugin, and the Go and Rust toolchains) have the licence files from
+the top of their archives (LICENSE, NOTICE, COPYING and the like) installed unchanged at
+/usr/local/share/doc/<tool>/. The native rootfs is the lean build of the same image and holds
+only gh and glab of them; rtk is in images built with BAKE_AGENT_CLIS=1 and BAKE_RTK=1,
+when the binary runs on the build host. The AWS CLI archive
+carries no licence file of its own, so that directory holds the project's LICENSE.txt and the
+Apache-2.0 text, with a SOURCE file naming where they come from. The Rust installer also
+places its components' notices under /usr/local/share/doc/. The notices of the modules inside
+such a tool stay with its upstream. The vendor agent CLIs that only an image built with
+BAKE_AGENT_CLIS=1 contains (Antigravity, Cursor, Grok, Kiro, Muse) come under their vendors'
+own terms and have no licence file of the tool at the top of their archives, so none is
+shipped for them; notices bundled inside an archive stay in its install directory.
 
 --------------------------------------------------------------------------------
 Statically linked binaries bundled in the native package (agent-fleet-native-*,
